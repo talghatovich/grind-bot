@@ -1,6 +1,5 @@
 """
-GRIND.system — Telegram-бот для персональной системы мотивации.
-Зарабатывай очки за полезные действия, трать на хотелки.
+GRIND.system v2 — Button-driven, minimal cognitive load.
 """
 
 import os
@@ -9,115 +8,83 @@ from datetime import datetime, timedelta, timezone
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler,
-    ConversationHandler, MessageHandler, filters, ContextTypes,
+    MessageHandler, filters, ContextTypes,
 )
 from supabase import create_client
-
-# ─── Config ───────────────────────────────────────────────────────────────────
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 SUPABASE_URL = os.environ["SUPABASE_URL"]
 SUPABASE_KEY = os.environ["SUPABASE_KEY"]
-OWNER_ID = int(os.environ.get("OWNER_ID", "0"))  # твой Telegram ID
+OWNER_ID = int(os.environ.get("OWNER_ID", "0"))
 
 logging.basicConfig(level=logging.INFO)
-log = logging.getLogger("grind")
-
 db = create_client(SUPABASE_URL, SUPABASE_KEY)
-
-# Timezone — Astana = UTC+5
 TZ = timezone(timedelta(hours=5))
 
-CATEGORY_EMOJI = {
+EMOJI = {
     "career": "💼", "health": "💪", "learning": "📚",
     "discipline": "🔒", "misc_task": "⚡",
     "material": "🛒", "activity": "🎮", "experience": "✈️",
     "slack": "😴", "misc_reward": "🎁",
 }
-
-TASK_CATEGORIES = ["career", "health", "learning", "discipline", "misc_task"]
-REWARD_CATEGORIES = ["material", "activity", "experience", "slack", "misc_reward"]
-
-CAT_LABELS = {
+LABELS = {
     "career": "Карьера", "health": "Здоровье", "learning": "Обучение",
     "discipline": "Дисциплина", "misc_task": "Прочее",
     "material": "Покупка", "activity": "Активность", "experience": "Опыт",
     "slack": "Послабление", "misc_reward": "Прочее",
 }
+TASK_CATS = ["career", "health", "learning", "discipline", "misc_task"]
+REWARD_CATS = ["material", "activity", "experience", "slack", "misc_reward"]
 
-# ─── DB helpers ───────────────────────────────────────────────────────────────
+def today_str():
+    return datetime.now(TZ).strftime("%Y-%m-%d")
 
-def get_user(uid: int) -> dict:
+# ─── DB ───
+
+def get_user(uid):
     res = db.table("users").select("*").eq("tid", uid).execute()
     if res.data:
         return res.data[0]
-    # auto-create
     user = {"tid": uid, "balance": 0}
     db.table("users").insert(user).execute()
     return user
 
-
-def update_balance(uid: int, delta: int):
+def update_balance(uid, delta):
     user = get_user(uid)
-    new_bal = user["balance"] + delta
-    db.table("users").update({"balance": new_bal}).eq("tid", uid).execute()
-    return new_bal
+    nb = user["balance"] + delta
+    db.table("users").update({"balance": nb}).eq("tid", uid).execute()
+    return nb
 
+def add_item(uid, kind, name, points, category):
+    db.table("items").insert({"tid": uid, "kind": kind, "name": name, "points": points, "category": category}).execute()
 
-def add_item(uid: int, kind: str, name: str, points: int, category: str):
-    db.table("items").insert({
-        "tid": uid, "kind": kind, "name": name,
-        "points": points, "category": category,
-    }).execute()
+def get_items(uid, kind):
+    return (db.table("items").select("*").eq("tid", uid).eq("kind", kind).order("category").execute()).data or []
 
-
-def get_items(uid: int, kind: str) -> list:
-    res = db.table("items").select("*").eq("tid", uid).eq("kind", kind).order("category").execute()
-    return res.data or []
-
-
-def delete_item(item_id: int):
+def delete_item(item_id):
     db.table("items").delete().eq("id", item_id).execute()
 
+def add_log(uid, action, name, points, category):
+    db.table("log").insert({"tid": uid, "action": action, "name": name, "points": points, "category": category, "ts": datetime.now(TZ).isoformat()}).execute()
 
-def add_log(uid: int, action: str, name: str, points: int, category: str):
-    db.table("log").insert({
-        "tid": uid, "action": action, "name": name,
-        "points": points, "category": category,
-        "ts": datetime.now(TZ).isoformat(),
-    }).execute()
+def get_today_log(uid):
+    ts = datetime.now(TZ).replace(hour=0, minute=0, second=0).isoformat()
+    return (db.table("log").select("*").eq("tid", uid).gte("ts", ts).order("ts", desc=True).execute()).data or []
 
-
-def get_today_log(uid: int) -> list:
-    today_start = datetime.now(TZ).replace(hour=0, minute=0, second=0).isoformat()
-    res = db.table("log").select("*").eq("tid", uid).gte("ts", today_start).order("ts", desc=True).execute()
-    return res.data or []
-
-
-def get_streak(uid: int) -> int:
-    """Count consecutive days with at least one 'earn' entry."""
+def get_streak(uid):
     res = db.table("log").select("ts").eq("tid", uid).eq("action", "earn").order("ts", desc=True).limit(200).execute()
-    if not res.data:
-        return 0
-    dates = sorted(set(
-        datetime.fromisoformat(r["ts"]).astimezone(TZ).date()
-        for r in res.data
-    ), reverse=True)
+    if not res.data: return 0
+    dates = sorted(set(datetime.fromisoformat(r["ts"]).astimezone(TZ).date() for r in res.data), reverse=True)
     today = datetime.now(TZ).date()
     streak = 0
     for i, d in enumerate(dates):
-        expected = today - timedelta(days=i)
-        if d == expected:
-            streak += 1
-        else:
-            break
+        if d == today - timedelta(days=i): streak += 1
+        else: break
     return streak
 
-
-def get_week_stats(uid: int) -> list:
-    week_ago = (datetime.now(TZ) - timedelta(days=6)).replace(hour=0, minute=0, second=0).isoformat()
-    res = db.table("log").select("*").eq("tid", uid).gte("ts", week_ago).execute()
-    rows = res.data or []
+def get_week_stats(uid):
+    wa = (datetime.now(TZ) - timedelta(days=6)).replace(hour=0, minute=0, second=0).isoformat()
+    rows = (db.table("log").select("*").eq("tid", uid).gte("ts", wa).execute()).data or []
     stats = {}
     for i in range(7):
         d = (datetime.now(TZ) - timedelta(days=6 - i)).date()
@@ -125,411 +92,270 @@ def get_week_stats(uid: int) -> list:
     for r in rows:
         d = str(datetime.fromisoformat(r["ts"]).astimezone(TZ).date())
         if d in stats:
-            if r["action"] == "earn":
-                stats[d]["earned"] += r["points"]
-            else:
-                stats[d]["spent"] += r["points"]
+            stats[d]["earned" if r["action"] == "earn" else "spent"] += r["points"]
     return stats
 
+def check_owner(uid):
+    return not OWNER_ID or uid == OWNER_ID
 
-# ─── Access check ─────────────────────────────────────────────────────────────
+# ─── UI ───
 
-def owner_only(func):
-    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
-        uid = update.effective_user.id
-        if OWNER_ID and uid != OWNER_ID:
-            await update.message.reply_text("⛔ Этот бот — персональный.")
+def home_kb():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("⚡ Выполнил", callback_data="m:done"),
+         InlineKeyboardButton("🎁 Награда", callback_data="m:spend")],
+        [InlineKeyboardButton("📊 Неделя", callback_data="m:stats"),
+         InlineKeyboardButton("📋 Сегодня", callback_data="m:log")],
+        [InlineKeyboardButton("⚙️ Настройки", callback_data="m:set")],
+    ])
+
+def back(to="m:home"):
+    return [InlineKeyboardButton("← Назад", callback_data=to)]
+
+def home_text(uid, extra=None):
+    u = get_user(uid)
+    s = get_streak(uid)
+    tl = get_today_log(uid)
+    e = sum(r["points"] for r in tl if r["action"] == "earn")
+    sp = sum(r["points"] for r in tl if r["action"] == "spend")
+    fire = "🔥" * min(s, 5) if s else ""
+    st = f"{fire} {s} дн." if s else "—"
+    base = f"💰 *{u['balance']}* очков\nСегодня  `+{e}` `−{sp}`  ·  {st}"
+    return f"{extra}\n\n{base}" if extra else base
+
+# ─── Handlers ───
+
+async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if not check_owner(uid): return
+    get_user(uid)
+    await update.message.reply_text(
+        home_text(uid, "🔥 *GRIND.system*"),
+        reply_markup=home_kb(), parse_mode="Markdown")
+
+async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    uid = q.from_user.id
+    if not check_owner(uid):
+        await q.answer("⛔"); return
+    await q.answer()
+    d = q.data
+
+    if d == "m:home":
+        await q.edit_message_text(home_text(uid), reply_markup=home_kb(), parse_mode="Markdown")
+
+    # ── DONE ──
+    elif d == "m:done":
+        items = get_items(uid, "task")
+        if not items:
+            await q.edit_message_text("Нет заданий — добавь в ⚙️",
+                reply_markup=InlineKeyboardMarkup([back()]))
             return
-        return await func(update, context)
-    return wrapper
+        kb = [[InlineKeyboardButton(f"{EMOJI.get(i['category'],'•')} {i['name']}  +{i['points']}", callback_data=f"do:{i['id']}")] for i in items]
+        kb.append(back())
+        await q.edit_message_text("⚡ *Что выполнил?*", reply_markup=InlineKeyboardMarkup(kb), parse_mode="Markdown")
 
-
-def owner_only_cb(func):
-    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
-        uid = update.effective_user.id
-        if OWNER_ID and uid != OWNER_ID:
-            await update.callback_query.answer("⛔ Нет доступа")
-            return
-        return await func(update, context)
-    return wrapper
-
-
-# ─── Handlers ─────────────────────────────────────────────────────────────────
-
-@owner_only
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    get_user(update.effective_user.id)
-    await update.message.reply_text(
-        "🔥 *GRIND\\.system* запущен\\!\n\n"
-        "Зарабатывай очки за полезные действия,\n"
-        "трать на свои хотелки\\.\n\n"
-        "📌 Команды:\n"
-        "/balance — баланс и статы\n"
-        "/tasks — мои задания\n"
-        "/rewards — мои награды\n"
-        "/add\\_task — добавить задание\n"
-        "/add\\_reward — добавить награду\n"
-        "/done — выполнить задание\n"
-        "/spend — потратить на награду\n"
-        "/log — история за сегодня\n"
-        "/week — статистика за неделю",
-        parse_mode="MarkdownV2",
-    )
-
-
-@owner_only
-async def cmd_balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    user = get_user(uid)
-    streak = get_streak(uid)
-    today = get_today_log(uid)
-    earned = sum(r["points"] for r in today if r["action"] == "earn")
-    spent = sum(r["points"] for r in today if r["action"] == "spend")
-
-    fire = "🔥" * min(streak, 7) if streak else "💤"
-
-    await update.message.reply_text(
-        f"💰 *Баланс: {user['balance']} очков*\n\n"
-        f"📈 Сегодня: +{earned} / −{spent}\n"
-        f"{fire} Стрик: {streak} дн.\n",
-        parse_mode="Markdown",
-    )
-
-
-@owner_only
-async def cmd_tasks(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    items = get_items(update.effective_user.id, "task")
-    if not items:
-        await update.message.reply_text("Нет заданий. Добавь через /add\\_task", parse_mode="MarkdownV2")
-        return
-    lines = ["⚡ *Мои задания:*\n"]
-    cur_cat = None
-    for it in items:
-        if it["category"] != cur_cat:
-            cur_cat = it["category"]
-            lines.append(f"\n{CATEGORY_EMOJI.get(cur_cat, '•')} _{CAT_LABELS.get(cur_cat, cur_cat)}_")
-        lines.append(f"  `+{it['points']}` {it['name']}")
-    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
-
-
-@owner_only
-async def cmd_rewards(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    items = get_items(uid, "reward")
-    bal = get_user(uid)["balance"]
-    if not items:
-        await update.message.reply_text("Нет наград. Добавь через /add\\_reward", parse_mode="MarkdownV2")
-        return
-    lines = ["🎯 *Мои награды:*\n"]
-    cur_cat = None
-    for it in items:
-        if it["category"] != cur_cat:
-            cur_cat = it["category"]
-            lines.append(f"\n{CATEGORY_EMOJI.get(cur_cat, '•')} _{CAT_LABELS.get(cur_cat, cur_cat)}_")
-        affordable = "✅" if bal >= it["points"] else "🔒"
-        lines.append(f"  {affordable} `−{it['points']}` {it['name']}")
-    lines.append(f"\n💰 Баланс: {bal}")
-    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
-
-
-# ─── Add task / reward conversation ──────────────────────────────────────────
-
-NAME, POINTS, CATEGORY = range(3)
-
-
-async def add_start(update: Update, context: ContextTypes.DEFAULT_TYPE, kind: str):
-    uid = update.effective_user.id
-    if OWNER_ID and uid != OWNER_ID:
-        await update.message.reply_text("⛔")
-        return ConversationHandler.END
-    context.user_data["add_kind"] = kind
-    label = "задания" if kind == "task" else "награды"
-    await update.message.reply_text(f"📝 Название {label}:")
-    return NAME
-
-
-@owner_only
-async def cmd_add_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    return await add_start(update, context, "task")
-
-
-@owner_only
-async def cmd_add_reward(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    return await add_start(update, context, "reward")
-
-
-async def recv_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["add_name"] = update.message.text.strip()
-    await update.message.reply_text("🔢 Сколько очков?")
-    return POINTS
-
-
-async def recv_points(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    txt = update.message.text.strip()
-    if not txt.isdigit() or int(txt) < 1:
-        await update.message.reply_text("Введи число > 0")
-        return POINTS
-    context.user_data["add_points"] = int(txt)
-
-    kind = context.user_data["add_kind"]
-    cats = TASK_CATEGORIES if kind == "task" else REWARD_CATEGORIES
-    buttons = [
-        [InlineKeyboardButton(
-            f"{CATEGORY_EMOJI[c]} {CAT_LABELS[c]}", callback_data=f"addcat:{c}"
-        )]
-        for c in cats
-    ]
-    await update.message.reply_text("📂 Категория:", reply_markup=InlineKeyboardMarkup(buttons))
-    return CATEGORY
-
-
-async def recv_category(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    await q.answer()
-    cat = q.data.split(":")[1]
-    uid = q.from_user.id
-    kind = context.user_data["add_kind"]
-    name = context.user_data["add_name"]
-    pts = context.user_data["add_points"]
-
-    add_item(uid, kind, name, pts, cat)
-
-    emoji = CATEGORY_EMOJI.get(cat, "•")
-    label = "Задание" if kind == "task" else "Награда"
-    sign = "+" if kind == "task" else "−"
-    await q.edit_message_text(
-        f"✅ {label} добавлено!\n\n"
-        f"{emoji} {name}\n"
-        f"`{sign}{pts} очков`",
-        parse_mode="Markdown",
-    )
-    return ConversationHandler.END
-
-
-async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Отменено.")
-    return ConversationHandler.END
-
-
-# ─── Done / Spend ────────────────────────────────────────────────────────────
-
-@owner_only
-async def cmd_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    items = get_items(update.effective_user.id, "task")
-    if not items:
-        await update.message.reply_text("Нет заданий. /add\\_task", parse_mode="MarkdownV2")
-        return
-    buttons = [
-        [InlineKeyboardButton(
-            f"{CATEGORY_EMOJI.get(it['category'], '•')} {it['name']} (+{it['points']})",
-            callback_data=f"done:{it['id']}"
-        )]
-        for it in items
-    ]
-    await update.message.reply_text("⚡ Что выполнил?", reply_markup=InlineKeyboardMarkup(buttons))
-
-
-@owner_only_cb
-async def cb_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    await q.answer()
-    item_id = int(q.data.split(":")[1])
-    uid = q.from_user.id
-
-    res = db.table("items").select("*").eq("id", item_id).execute()
-    if not res.data:
-        await q.edit_message_text("❌ Не найдено")
-        return
-    it = res.data[0]
-    new_bal = update_balance(uid, it["points"])
-    add_log(uid, "earn", it["name"], it["points"], it["category"])
-
-    await q.edit_message_text(
-        f"✅ *Выполнено!*\n\n"
-        f"{CATEGORY_EMOJI.get(it['category'], '•')} {it['name']}\n"
-        f"`+{it['points']}` очков\n\n"
-        f"💰 Баланс: *{new_bal}*",
-        parse_mode="Markdown",
-    )
-
-
-@owner_only
-async def cmd_spend(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    bal = get_user(uid)["balance"]
-    items = get_items(uid, "reward")
-    if not items:
-        await update.message.reply_text("Нет наград. /add\\_reward", parse_mode="MarkdownV2")
-        return
-    buttons = []
-    for it in items:
-        can = bal >= it["points"]
-        label = f"{CATEGORY_EMOJI.get(it['category'], '•')} {it['name']} (−{it['points']})"
-        if not can:
-            label = f"🔒 {it['name']} (−{it['points']})"
-        buttons.append([InlineKeyboardButton(label, callback_data=f"spend:{it['id']}")])
-    await update.message.reply_text(
-        f"🎯 На что потратить? (баланс: {bal})",
-        reply_markup=InlineKeyboardMarkup(buttons),
-    )
-
-
-@owner_only_cb
-async def cb_spend(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    await q.answer()
-    item_id = int(q.data.split(":")[1])
-    uid = q.from_user.id
-
-    res = db.table("items").select("*").eq("id", item_id).execute()
-    if not res.data:
-        await q.edit_message_text("❌ Не найдено")
-        return
-    it = res.data[0]
-    user = get_user(uid)
-
-    if user["balance"] < it["points"]:
+    elif d.startswith("do:"):
+        it = (db.table("items").select("*").eq("id", int(d[3:])).execute()).data
+        if not it: await q.edit_message_text("❌"); return
+        it = it[0]
+        update_balance(uid, it["points"])
+        add_log(uid, "earn", it["name"], it["points"], it["category"])
         await q.edit_message_text(
-            f"🔒 Не хватает очков!\n\n"
-            f"Нужно: {it['points']}, есть: {user['balance']}\n"
-            f"Заработай ещё {it['points'] - user['balance']} → /done"
-        )
-        return
+            home_text(uid, f"✅ *{it['name']}*  `+{it['points']}`"),
+            reply_markup=home_kb(), parse_mode="Markdown")
 
-    new_bal = update_balance(uid, -it["points"])
-    add_log(uid, "spend", it["name"], it["points"], it["category"])
+    # ── SPEND ──
+    elif d == "m:spend":
+        bal = get_user(uid)["balance"]
+        items = get_items(uid, "reward")
+        if not items:
+            await q.edit_message_text("Нет наград — добавь в ⚙️",
+                reply_markup=InlineKeyboardMarkup([back()]))
+            return
+        kb = []
+        for i in items:
+            ok = bal >= i["points"]
+            lbl = f"{EMOJI.get(i['category'],'•')} {i['name']}  −{i['points']}" if ok else f"🔒 {i['name']}  −{i['points']}"
+            kb.append([InlineKeyboardButton(lbl, callback_data=f"sp:{i['id']}")])
+        kb.append(back())
+        await q.edit_message_text(f"🎁 *Награда?*  Баланс: `{bal}`",
+            reply_markup=InlineKeyboardMarkup(kb), parse_mode="Markdown")
 
-    await q.edit_message_text(
-        f"🎁 *Награда получена!*\n\n"
-        f"{CATEGORY_EMOJI.get(it['category'], '•')} {it['name']}\n"
-        f"`−{it['points']}` очков\n\n"
-        f"💰 Баланс: *{new_bal}*\n\n"
-        f"_Заслужил — наслаждайся без вины_ ✨",
-        parse_mode="Markdown",
-    )
+    elif d.startswith("sp:"):
+        it = (db.table("items").select("*").eq("id", int(d[3:])).execute()).data
+        if not it: return
+        it = it[0]
+        if get_user(uid)["balance"] < it["points"]:
+            need = it["points"] - get_user(uid)["balance"]
+            await q.edit_message_text(
+                home_text(uid, f"🔒 Не хватает *{need}* очков"),
+                reply_markup=home_kb(), parse_mode="Markdown")
+            return
+        await q.edit_message_text(
+            f"🎁 *{it['name']}*\n`−{it['points']}` очков\n\n_Честно заработал?_",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ Забираю", callback_data=f"sy:{it['id']}"),
+                 InlineKeyboardButton("← Нет", callback_data="m:spend")]
+            ]), parse_mode="Markdown")
 
+    elif d.startswith("sy:"):
+        it = (db.table("items").select("*").eq("id", int(d[3:])).execute()).data
+        if not it: return
+        it = it[0]
+        if get_user(uid)["balance"] < it["points"]:
+            await q.edit_message_text("🔒 Не хватает очков", reply_markup=InlineKeyboardMarkup([back()]))
+            return
+        update_balance(uid, -it["points"])
+        add_log(uid, "spend", it["name"], it["points"], it["category"])
+        await q.edit_message_text(
+            home_text(uid, f"🎁 *{it['name']}*\n_Наслаждайся_ ✨"),
+            reply_markup=home_kb(), parse_mode="Markdown")
 
-# ─── Log & Stats ─────────────────────────────────────────────────────────────
+    # ── STATS ──
+    elif d == "m:stats":
+        stats = get_week_stats(uid)
+        streak = get_streak(uid)
+        dn = ["пн","вт","ср","чт","пт","сб","вс"]
+        mx = max((s["earned"] for s in stats.values()), default=1) or 1
+        lines = []
+        for ds, s in stats.items():
+            dt = datetime.fromisoformat(ds+"T00:00:00")
+            bl = int((s["earned"]/mx)*8)
+            bar = "█"*bl + "░"*(8-bl)
+            mark = " ◀" if ds == today_str() else ""
+            lines.append(f"`{dn[dt.weekday()]}` {bar} +{s['earned']}{mark}")
+        te = sum(s["earned"] for s in stats.values())
+        ts_ = sum(s["spent"] for s in stats.values())
+        fire = "🔥"*min(streak,5) if streak else ""
+        await q.edit_message_text(
+            f"📊 *Неделя*\n\n" + "\n".join(lines) +
+            f"\n\n`+{te}` / `−{ts_}`  ·  {fire} {streak} дн.",
+            reply_markup=InlineKeyboardMarkup([back()]), parse_mode="Markdown")
 
-@owner_only
-async def cmd_log(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    entries = get_today_log(update.effective_user.id)
-    if not entries:
-        await update.message.reply_text("📋 Сегодня пока пусто. Давай /done!")
-        return
-    lines = ["📋 *Сегодня:*\n"]
-    for e in entries:
-        sign = "+" if e["action"] == "earn" else "−"
-        time = datetime.fromisoformat(e["ts"]).astimezone(TZ).strftime("%H:%M")
-        emoji = CATEGORY_EMOJI.get(e["category"], "•")
-        lines.append(f"`{time}` {emoji} {sign}{e['points']} {e['name']}")
-    earned = sum(e["points"] for e in entries if e["action"] == "earn")
-    spent = sum(e["points"] for e in entries if e["action"] == "spend")
-    lines.append(f"\n📈 Итого: +{earned} / −{spent}")
-    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+    # ── LOG ──
+    elif d == "m:log":
+        entries = get_today_log(uid)
+        if not entries:
+            await q.edit_message_text("📋 Сегодня пусто",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("⚡ Выполнил", callback_data="m:done")], back()
+                ]))
+            return
+        lines = []
+        for e in entries:
+            sign = "+" if e["action"]=="earn" else "−"
+            t = datetime.fromisoformat(e["ts"]).astimezone(TZ).strftime("%H:%M")
+            lines.append(f"`{t}` {EMOJI.get(e['category'],'•')} {sign}{e['points']} {e['name']}")
+        er = sum(e["points"] for e in entries if e["action"]=="earn")
+        sp = sum(e["points"] for e in entries if e["action"]=="spend")
+        await q.edit_message_text(
+            "📋 *Сегодня*\n\n" + "\n".join(lines) + f"\n\nИтого: `+{er}` `−{sp}`",
+            reply_markup=InlineKeyboardMarkup([back()]), parse_mode="Markdown")
 
+    # ── SETTINGS ──
+    elif d == "m:set":
+        await q.edit_message_text("⚙️ *Настройки*", reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("➕ Задание", callback_data="s:at"),
+             InlineKeyboardButton("➕ Награда", callback_data="s:ar")],
+            [InlineKeyboardButton("📝 Задания", callback_data="s:lt"),
+             InlineKeyboardButton("🎯 Награды", callback_data="s:lr")],
+            [InlineKeyboardButton("🗑 Удалить", callback_data="s:del")],
+            back(),
+        ]), parse_mode="Markdown")
 
-@owner_only
-async def cmd_week(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    elif d in ("s:at", "s:ar"):
+        kind = "task" if d == "s:at" else "reward"
+        ctx.user_data["add_kind"] = kind
+        cats = TASK_CATS if kind == "task" else REWARD_CATS
+        kb = [[InlineKeyboardButton(f"{EMOJI[c]} {LABELS[c]}", callback_data=f"ac:{c}")] for c in cats]
+        kb.append(back("m:set"))
+        await q.edit_message_text("📂 Выбери категорию:", reply_markup=InlineKeyboardMarkup(kb))
+
+    elif d.startswith("ac:"):
+        ctx.user_data["add_cat"] = d[3:]
+        ctx.user_data["add_step"] = "name"
+        e = EMOJI.get(d[3:],"")
+        await q.edit_message_text(f"{e} Напиши название:")
+
+    elif d == "s:lt":
+        items = get_items(uid, "task")
+        if not items: text = "Пусто"
+        else:
+            lines, cur = [], None
+            for i in items:
+                if i["category"] != cur:
+                    cur = i["category"]
+                    lines.append(f"\n{EMOJI.get(cur,'•')} _{LABELS.get(cur,'')}_")
+                lines.append(f"  `+{i['points']}` {i['name']}")
+            text = "⚡ *Задания*\n" + "\n".join(lines)
+        await q.edit_message_text(text, reply_markup=InlineKeyboardMarkup([back("m:set")]), parse_mode="Markdown")
+
+    elif d == "s:lr":
+        items = get_items(uid, "reward")
+        bal = get_user(uid)["balance"]
+        if not items: text = "Пусто"
+        else:
+            lines, cur = [], None
+            for i in items:
+                if i["category"] != cur:
+                    cur = i["category"]
+                    lines.append(f"\n{EMOJI.get(cur,'•')} _{LABELS.get(cur,'')}_")
+                m = "✅" if bal >= i["points"] else "🔒"
+                lines.append(f"  {m} `−{i['points']}` {i['name']}")
+            text = f"🎯 *Награды*\n" + "\n".join(lines) + f"\n\n💰 {bal}"
+        await q.edit_message_text(text, reply_markup=InlineKeyboardMarkup([back("m:set")]), parse_mode="Markdown")
+
+    elif d == "s:del":
+        all_i = get_items(uid, "task") + get_items(uid, "reward")
+        if not all_i:
+            await q.edit_message_text("Нечего удалять", reply_markup=InlineKeyboardMarkup([back("m:set")]))
+            return
+        kb = [[InlineKeyboardButton(
+            f"❌ {'⚡' if i['kind']=='task' else '🎯'} {i['name']} ({i['points']})",
+            callback_data=f"dl:{i['id']}")] for i in all_i]
+        kb.append(back("m:set"))
+        await q.edit_message_text("🗑 Удалить:", reply_markup=InlineKeyboardMarkup(kb))
+
+    elif d.startswith("dl:"):
+        delete_item(int(d[3:]))
+        await q.edit_message_text("🗑 Удалено", reply_markup=InlineKeyboardMarkup([back("m:set")]))
+
+async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
-    stats = get_week_stats(uid)
-    streak = get_streak(uid)
+    if not check_owner(uid): return
+    step = ctx.user_data.get("add_step")
 
-    lines = ["📊 *Неделя:*\n"]
-    days_ru = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
-    max_e = max((s["earned"] for s in stats.values()), default=1) or 1
+    if step == "name":
+        ctx.user_data["add_name"] = update.message.text.strip()
+        ctx.user_data["add_step"] = "points"
+        await update.message.reply_text("🔢 Сколько очков?")
 
-    for ds, s in stats.items():
-        d = datetime.fromisoformat(ds + "T00:00:00")
-        day_name = days_ru[d.weekday()]
-        bar_len = int((s["earned"] / max_e) * 8)
-        bar = "█" * bar_len + "░" * (8 - bar_len)
-        today_mark = " ◀" if ds == datetime.now(TZ).strftime("%Y-%m-%d") else ""
-        lines.append(f"`{day_name}` {bar} +{s['earned']}{today_mark}")
-
-    total_earned = sum(s["earned"] for s in stats.values())
-    total_spent = sum(s["spent"] for s in stats.values())
-    lines.append(f"\n📈 За неделю: +{total_earned} / −{total_spent}")
-    lines.append(f"🔥 Стрик: {streak} дн.")
-
-    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
-
-
-# ─── Delete items ─────────────────────────────────────────────────────────────
-
-@owner_only
-async def cmd_delete(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    tasks = get_items(uid, "task")
-    rewards = get_items(uid, "reward")
-    all_items = tasks + rewards
-    if not all_items:
-        await update.message.reply_text("Нечего удалять.")
-        return
-    buttons = []
-    for it in all_items:
-        emoji = CATEGORY_EMOJI.get(it["category"], "•")
-        kind_label = "⚡" if it["kind"] == "task" else "🎯"
-        buttons.append([InlineKeyboardButton(
-            f"❌ {kind_label} {emoji} {it['name']} ({it['points']})",
-            callback_data=f"del:{it['id']}"
-        )])
-    await update.message.reply_text("Что удалить?", reply_markup=InlineKeyboardMarkup(buttons))
-
-
-@owner_only_cb
-async def cb_delete(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    await q.answer()
-    item_id = int(q.data.split(":")[1])
-    delete_item(item_id)
-    await q.edit_message_text("🗑 Удалено.")
-
-
-# ─── Main ─────────────────────────────────────────────────────────────────────
+    elif step == "points":
+        t = update.message.text.strip()
+        if not t.isdigit() or int(t) < 1:
+            await update.message.reply_text("Число > 0"); return
+        kind = ctx.user_data.get("add_kind","task")
+        name = ctx.user_data.get("add_name","?")
+        cat = ctx.user_data.get("add_cat","misc_task")
+        add_item(uid, kind, name, int(t), cat)
+        ctx.user_data["add_step"] = None
+        sign = "+" if kind=="task" else "−"
+        lbl = "Задание" if kind=="task" else "Награда"
+        await update.message.reply_text(
+            home_text(uid, f"✅ {lbl}: *{name}* `{sign}{t}`"),
+            reply_markup=home_kb(), parse_mode="Markdown")
+    else:
+        await update.message.reply_text(
+            home_text(uid), reply_markup=home_kb(), parse_mode="Markdown")
 
 def main():
     app = Application.builder().token(BOT_TOKEN).build()
-
-    # Conversations
-    add_task_conv = ConversationHandler(
-        entry_points=[CommandHandler("add_task", cmd_add_task)],
-        states={
-            NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, recv_name)],
-            POINTS: [MessageHandler(filters.TEXT & ~filters.COMMAND, recv_points)],
-            CATEGORY: [CallbackQueryHandler(recv_category, pattern=r"^addcat:")],
-        },
-        fallbacks=[CommandHandler("cancel", cancel)],
-    )
-
-    add_reward_conv = ConversationHandler(
-        entry_points=[CommandHandler("add_reward", cmd_add_reward)],
-        states={
-            NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, recv_name)],
-            POINTS: [MessageHandler(filters.TEXT & ~filters.COMMAND, recv_points)],
-            CATEGORY: [CallbackQueryHandler(recv_category, pattern=r"^addcat:")],
-        },
-        fallbacks=[CommandHandler("cancel", cancel)],
-    )
-
     app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("balance", cmd_balance))
-    app.add_handler(CommandHandler("tasks", cmd_tasks))
-    app.add_handler(CommandHandler("rewards", cmd_rewards))
-    app.add_handler(CommandHandler("done", cmd_done))
-    app.add_handler(CommandHandler("spend", cmd_spend))
-    app.add_handler(CommandHandler("log", cmd_log))
-    app.add_handler(CommandHandler("week", cmd_week))
-    app.add_handler(CommandHandler("delete", cmd_delete))
-    app.add_handler(add_task_conv)
-    app.add_handler(add_reward_conv)
-    app.add_handler(CallbackQueryHandler(cb_done, pattern=r"^done:"))
-    app.add_handler(CallbackQueryHandler(cb_spend, pattern=r"^spend:"))
-    app.add_handler(CallbackQueryHandler(cb_delete, pattern=r"^del:"))
-
-    log.info("🔥 GRIND.system started")
+    app.add_handler(CallbackQueryHandler(on_callback))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    logging.info("🔥 GRIND.system v2")
     app.run_polling(drop_pending_updates=True)
-
 
 if __name__ == "__main__":
     main()
